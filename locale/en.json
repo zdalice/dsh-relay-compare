@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Relay cost compare",
-    "description": "Compares DeepSeek official peak/off-peak prices with a third-party relay's published prices in real time, showing what the relay saved for this session, today and in total under the composer, with per-model official and relay unit prices on demand.",
+    "description": "Compares DeepSeek official peak/off-peak prices with a third-party relay's published prices in real time, showing this turn, this session and cumulative savings inside the official Turn usage dialog, with New API /api/pricing and manual prices.",
     "detail": "docs/DETAIL.md"
   }
 }
