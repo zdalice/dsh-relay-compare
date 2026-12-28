@@ -13,14 +13,16 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { evaluateBillingExpr, normalizeNewApiPricing } from './lib/pricing.js'
 
 export const name = 'relay-compare'
 export const inject = ['llm', 'webServer']
 
 const ROUTE = '/dsh-relay-compare'
-const BUILD = '0.2.0'
+const BUILD = '0.3.0'
 const STORAGE_DIR = 'storages/relay-compare'
 const MAX_SESSIONS = 300
+const MAX_TURNS_PER_SESSION = 120
 const REFRESH_FALLBACK_MINUTES = 30
 
 /** 包装路由嵌套标记:同一次请求只在最外层记一次。 */
@@ -66,6 +68,8 @@ const DEFAULT_SETTINGS = {
   holidays: [],
   modelMap: {},
   manualPrices: {},
+  newApiGroup: '',
+  newApiExchangeRate: null,
 }
 
 const home = () => process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
@@ -174,8 +178,29 @@ function costOf(buckets, price) {
     per1M(buckets.cacheRead, cached) +
     per1M(buckets.cacheWrite, cachedWrite) +
     per1M(buckets.input, miss) +
-    per1M(buckets.output + buckets.reasoning, out)
+    // DSH 的 outputTokens 已包含 reasoningTokens（UI 写作「其中推理」），不再重复加。
+    per1M(buckets.output, out)
   )
+}
+
+function sanitizeManualPrices(input) {
+  const out = {}
+  if (!input || typeof input !== 'object') return out
+  for (const [rawModel, rawRow] of Object.entries(input)) {
+    const model = String(rawModel ?? '').trim()
+    if (!model || !rawRow || typeof rawRow !== 'object') continue
+    const row = {}
+    for (const field of ['input', 'cached', 'cachedWrite', 'output']) {
+      if (rawRow[field] == null || rawRow[field] === '') continue
+      const n = Number(rawRow[field])
+      if (Number.isFinite(n) && n >= 0) row[field] = n
+    }
+    if (row.input == null || row.output == null) continue
+    row.cached ??= 0
+    row.cachedWrite ??= row.cached
+    out[model] = row
+  }
+  return out
 }
 
 function normalizeList(json) {
@@ -296,6 +321,16 @@ function migrateState(state) {
     migrations.push('at-tier-split-v1')
   }
 
+  // turn-entries-v1(0.3.0):每轮用量快照；老会话补空对象，不伪造历史轮次。
+  if (!migrations.includes('turn-entries-v1')) {
+    for (const session of Object.values(state.sessions)) {
+      if (session && typeof session === 'object' && (!session.turns || typeof session.turns !== 'object')) {
+        session.turns = {}
+      }
+    }
+    migrations.push('turn-entries-v1')
+  }
+
   state.migrations = migrations
   return state
 }
@@ -311,13 +346,14 @@ function loadState() {
   const state = {
     version: 1,
     settings: { ...DEFAULT_SETTINGS },
-    prices: { fetchedAt: 0, error: null, list: {}, platform: {}, official: {} },
+    prices: { fetchedAt: 0, error: null, mode: 'legacy', list: {}, platform: {}, official: {}, newApi: null },
     days: {},
     sessions: {},
   }
   if (raw && typeof raw === 'object') {
     state.settings = { ...DEFAULT_SETTINGS, ...(raw.settings ?? {}) }
     state.prices = { ...state.prices, ...(raw.prices ?? {}) }
+    if (!state.prices.mode) state.prices.mode = 'legacy'
     state.days = raw.days && typeof raw.days === 'object' ? raw.days : {}
     state.sessions = raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {}
   }
@@ -365,6 +401,10 @@ export function apply(ctx) {
         source: 'manual',
       }
     }
+    const newApiRow = state.prices.mode === 'new-api' ? state.prices.newApi?.models?.[mapped] : null
+    if (newApiRow) {
+      return { relay: null, relayModel: mapped, source: 'new-api', newApiRow }
+    }
     const platform = state.prices.platform?.[mapped]
     const list = state.prices.list?.[mapped]
     if (settings.priceSource === 'list' && list) {
@@ -373,6 +413,99 @@ export function apply(ctx) {
     if (platform) return { relay: platform, relayModel: mapped, source: 'platform' }
     if (list) return { relay: list, relayModel: mapped, source: 'list' }
     return { relay: null, relayModel: mapped, source: 'none' }
+  }
+
+  /**
+   * 取一次调用在 New API 上的实际成本（CNY）。
+   * 动态表达式按调用时刻与 token 数求值；求不了就回退静态倍率；分组拿不到就不乘、明示口径。
+   */
+  const quoteNewApi = (row, buckets, atMs) => {
+    const settings = state.settings
+    const newApi = state.prices.newApi
+    const group = String(settings.newApiGroup ?? '').trim()
+    let groupRatio = 1
+    let groupLabel = '公开基础价（未乘分组）'
+    if (group) {
+      if (row.enableGroups?.length && !row.enableGroups.includes(group)) {
+        return {
+          cost: null, source: 'new-api', basis: 'new-api-group-missing',
+          detail: `分组 ${group} 不适用于该模型`,
+        }
+      }
+      const ratio = Number(newApi?.groupRatios?.[group])
+      if (!Number.isFinite(ratio) || ratio < 0) {
+        return {
+          cost: null, source: 'new-api', basis: 'new-api-group-missing',
+          detail: `公开价目里没有分组 ${group} 的倍率`,
+        }
+      }
+      groupRatio = ratio
+      groupLabel = `分组 ${group} ×${ratio}`
+    }
+    const configuredRate = Number(settings.newApiExchangeRate)
+    const rate = Number.isFinite(configuredRate) && configuredRate > 0
+      ? configuredRate
+      : Number(newApi?.currency?.cnyRate) > 0 ? Number(newApi.currency.cnyRate) : 1
+    const rateLabel = Number.isFinite(configuredRate) && configuredRate > 0
+      ? `手填汇率 ${rate}`
+      : `站点汇率 ${rate}`
+    const common = `${groupLabel} · ${rateLabel}`
+
+    if (row.billingExpr && row.billingMode === 'tiered_expr') {
+      const evaluated = evaluateBillingExpr(row.billingExpr, buckets, atMs)
+      if (evaluated.ok) {
+        return {
+          cost: evaluated.costUsd * groupRatio * rate,
+          source: 'new-api',
+          basis: 'new-api-expr',
+          detail: `New API 动态表达式${evaluated.tier ? ` · ${evaluated.tier}` : ''} · ${common}`,
+        }
+      }
+      // 表达式求值失败时继续走静态倍率，并把原因留在口径说明里。
+      const staticCost = row.quotaType === 1 || row.staticUsd?.perRequest > 0
+        ? row.staticUsd.perRequest * groupRatio * rate
+        : costOf(buckets, row.staticUsd) * groupRatio * rate
+      if (Number.isFinite(staticCost)) {
+        return {
+          cost: staticCost,
+          source: 'new-api',
+          basis: 'new-api-static-fallback',
+          detail: `表达式无法回放（${evaluated.error}），回退静态倍率 · ${common}`,
+        }
+      }
+    }
+    if (row.quotaType === 1 || row.staticUsd?.perRequest > 0) {
+      const fixed = Number(row.staticUsd?.perRequest ?? row.modelPrice ?? 0)
+      if (Number.isFinite(fixed) && fixed >= 0) {
+        return {
+          cost: fixed * groupRatio * rate,
+          source: 'new-api', basis: 'new-api-request',
+          detail: `New API 按次价 · ${common}`,
+        }
+      }
+    }
+    if (row.staticUsd) {
+      return {
+        cost: costOf(buckets, row.staticUsd) * groupRatio * rate,
+        source: 'new-api', basis: 'new-api-static',
+        detail: `New API 静态倍率 · ${common}`,
+      }
+    }
+    return { cost: null, source: 'new-api', basis: 'none', detail: 'New API 价目缺少该模型' }
+  }
+
+  /** 按一次调用求中转站成本，返回金额和口径。 */
+  const quoteRelay = (model, buckets, atMs) => {
+    const selection = providerPriceFor(model)
+    if (selection.source === 'new-api') return quoteNewApi(selection.newApiRow, buckets, atMs)
+    if (selection.source === 'none') return { cost: null, source: 'none', basis: 'none', detail: '无中转站价' }
+    const cost = costOf(buckets, selection.relay)
+    return {
+      cost,
+      source: selection.source,
+      basis: selection.source,
+      detail: selection.source === 'manual' ? '手填单价' : selection.source === 'platform' ? '中转站政策价' : '中转站表价',
+    }
   }
 
   const officialPriceFor = (model, tier) => {
@@ -390,17 +523,54 @@ export function apply(ctx) {
   }
 
   const priceReport = (model) => {
-    const { relay, relayModel, source } = providerPriceFor(model)
+    const selection = providerPriceFor(model)
+    const { relay, relayModel, source } = selection
     const peak = officialPriceFor(model, 'peak')
     const off = officialPriceFor(model, 'off')
+    let reportRelay = relay
+    let relayBasis = source === 'manual' ? 'manual' : source === 'platform' ? 'platform' : source === 'list' ? 'list' : 'none'
+    let list = state.prices.list?.[relayModel] ?? null
+    let platform = state.prices.platform?.[relayModel] ?? null
+    if (source === 'new-api' && selection.newApiRow) {
+      const row = selection.newApiRow
+      const newApi = state.prices.newApi
+      const configuredRate = Number(state.settings.newApiExchangeRate)
+      const rate = Number.isFinite(configuredRate) && configuredRate > 0
+        ? configuredRate
+        : Number(newApi?.currency?.cnyRate) > 0 ? Number(newApi.currency.cnyRate) : 1
+      const group = String(state.settings.newApiGroup ?? '').trim()
+      let groupRatio = 1
+      let groupOk = true
+      if (group) {
+        const ratio = Number(newApi?.groupRatios?.[group])
+        if (!Number.isFinite(ratio) || (row.enableGroups?.length && !row.enableGroups.includes(group))) groupOk = false
+        else groupRatio = ratio
+      }
+      const factor = (groupOk ? groupRatio : 1) * rate
+      const staticCny = {
+        input: row.staticUsd.input * factor,
+        cached: row.staticUsd.cached * factor,
+        cachedWrite: row.staticUsd.cachedWrite * factor,
+        output: row.staticUsd.output * factor,
+        perRequest: row.staticUsd.perRequest * factor,
+      }
+      reportRelay = staticCny
+      list = staticCny
+      platform = null
+      relayBasis = !groupOk ? 'new-api-group-missing'
+        : row.billingExpr && row.billingMode === 'tiered_expr' ? 'new-api-expr'
+        : row.quotaType === 1 || row.staticUsd.perRequest > 0 ? 'new-api-request'
+        : 'new-api-static'
+    }
     return {
       model,
       relayModel,
       source,
-      relay,
+      relay: reportRelay,
+      relayBasis,
       // 中转站两个公开口径都给出,便于核对实际账单:模型表价与平台政策价。
-      list: state.prices.list?.[relayModel] ?? null,
-      platform: state.prices.platform?.[relayModel] ?? null,
+      list,
+      platform,
       officialPeak: peak,
       officialOff: off,
       tiered: peak && off && (peak.miss !== off.miss || peak.out !== off.out),
@@ -415,6 +585,17 @@ export function apply(ctx) {
       return wanted.length > 0 && (value === wanted || value.endsWith(`-${wanted}`) || value.includes(wanted))
     })
   }
+
+  /** 当前正在进行的轮次：只用于把调用归到具体 turn，不影响全局账本。 */
+  const activeTurns = new Map()
+  ctx.on('session/event', (session, event) => {
+    try {
+      const sid = String(session?.id ?? '')
+      if (!sid || !event) return
+      if (event.type === 'turn/start') activeTurns.set(sid, event.data?.turn)
+      else if (event.type === 'turn/end') activeTurns.delete(sid)
+    } catch { /* 账本不能因事件形状变化而中断 */ }
+  })
 
   const record = (usage, options, atMs) => {
     const model = String(options?.model ?? 'unknown')
@@ -431,7 +612,8 @@ export function apply(ctx) {
     const prices = priceReport(model)
     const peakCost = costOf(buckets, prices.officialPeak)
     const offCost = costOf(buckets, prices.officialOff)
-    const relayCost = costOf(buckets, prices.relay)
+    const relayQuote = quoteRelay(model, buckets, atMs)
+    const relayCost = relayQuote.cost
     // 差额只在两侧都有价时累加:否则「省了多少」无从谈起,不能拿 0 当中转站价。
     const comparable = peakCost != null && offCost != null && relayCost != null
     // 官方按「这次调用真实落在的档位」计。非 DeepSeek 模型官方只有单一档位,peak 与 off 同值,不影响结果。
@@ -464,10 +646,21 @@ export function apply(ctx) {
     mergeEntry(day.total, { ...buckets, ...costs })
     mergeEntry((day.byKey[key] ??= newEntry()), { ...buckets, ...costs })
     const sessionId = String(options?.sessionId ?? 'unknown')
-    const session = (state.sessions[sessionId] ??= { id: sessionId, at: atMs, total: newEntry(), byKey: {} })
+    const session = (state.sessions[sessionId] ??= { id: sessionId, at: atMs, total: newEntry(), byKey: {}, turns: {} })
     session.at = atMs
+    session.turns ??= {}
     mergeEntry(session.total, { ...buckets, ...costs })
     mergeEntry((session.byKey[key] ??= newEntry()), { ...buckets, ...costs })
+    const turn = activeTurns.get(sessionId)
+    if (turn !== undefined && turn !== null) {
+      const turnKey = String(turn)
+      const turnEntry = (session.turns[turnKey] ??= newEntry())
+      mergeEntry(turnEntry, { ...buckets, ...costs })
+      turnEntry.basis = relayQuote.basis
+      turnEntry.basisDetail = relayQuote.detail
+      turnEntry.relaySource = relayQuote.source
+      pruneTurns(session)
+    }
     pruneSessions(state)
     markDirty()
   }
@@ -510,21 +703,60 @@ export function apply(ctx) {
   const refreshPrices = async () => {
     const base = String(state.settings.baseUrl ?? '').replace(/\/+$/, '')
     if (!base) throw new Error('未配置中转站地址')
-    const [listJson, platformJson] = await Promise.all([
-      fetchJson(`${base}/api/prices`),
-      fetchJson(`${base}/api/platform_price/public`).catch(() => null),
-    ])
-    const list = normalizeList(listJson)
-    const platform = platformJson ? normalizePlatform(platformJson) : { platform: {}, official: {} }
-    state.prices = {
-      fetchedAt: Date.now(),
-      error: null,
-      list,
-      platform: platform.platform,
-      official: platform.official,
+    let legacyError = null
+    try {
+      const [listJson, platformJson] = await Promise.all([
+        fetchJson(`${base}/api/prices`),
+        fetchJson(`${base}/api/platform_price/public`).catch(() => null),
+      ])
+      const list = normalizeList(listJson)
+      if (!Object.keys(list).length) throw new Error('/api/prices 没有模型数据')
+      const platform = platformJson ? normalizePlatform(platformJson) : { platform: {}, official: {} }
+      state.prices = {
+        fetchedAt: Date.now(),
+        error: null,
+        mode: 'legacy',
+        list,
+        platform: platform.platform,
+        official: platform.official,
+        newApi: null,
+      }
+      markDirty()
+      return {
+        mode: 'legacy',
+        models: Object.keys(list).length,
+        platformModels: Object.keys(platform.platform).length,
+      }
+    } catch (error) {
+      legacyError = error
     }
-    markDirty()
-    return { models: Object.keys(list).length, platformModels: Object.keys(platform.platform).length }
+
+    try {
+      const [pricingJson, statusJson] = await Promise.all([
+        fetchJson(`${base}/api/pricing`),
+        fetchJson(`${base}/api/status`).catch(() => null),
+      ])
+      const newApi = normalizeNewApiPricing(pricingJson, statusJson)
+      state.prices = {
+        fetchedAt: Date.now(),
+        error: null,
+        mode: 'new-api',
+        list: {},
+        platform: {},
+        official: {},
+        newApi,
+      }
+      markDirty()
+      return {
+        mode: 'new-api',
+        models: Object.keys(newApi.models).length,
+        platformModels: 0,
+      }
+    } catch (error) {
+      throw new Error(
+        `/api/prices 不可用（${String(legacyError?.message ?? legacyError)}）；New API /api/pricing 也不可用（${String(error?.message ?? error)}）`,
+      )
+    }
   }
 
   const refreshQuietly = () => {
@@ -593,6 +825,15 @@ export function apply(ctx) {
     for (const day of Object.values(state.days)) mergeEntry(total, day.total)
     const session = sessionId ? state.sessions[String(sessionId)] ?? null : null
     const days = Object.keys(state.days).sort()
+    const newApi = state.prices.mode === 'new-api' ? state.prices.newApi : null
+    const groupNames = newApi ? Object.keys(newApi.groupRatios ?? {}) : []
+    const groupEntries = groupNames.map((name) => ({
+      name,
+      ratio: newApi.groupRatios[name],
+      label: newApi.usableGroups?.[name] ?? '',
+      auto: Array.isArray(newApi.autoGroups) && newApi.autoGroups.includes(name),
+    }))
+    groupEntries.sort((a, b) => a.name.localeCompare(b.name))
     return {
       ok: true,
       build: BUILD,
@@ -601,13 +842,28 @@ export function apply(ctx) {
       nextSwitchAt: nextSwitchAt(Date.now()),
       since: days[0] ?? null,
       settings: state.settings,
+      coverage: {
+        retainedSessions: Object.keys(state.sessions).length,
+        maxSessions: MAX_SESSIONS,
+        days: days.length,
+      },
       prices: {
         fetchedAt: state.prices.fetchedAt ?? 0,
         error: state.prices.error ?? null,
+        mode: state.prices.mode ?? 'legacy',
         listCount: Object.keys(state.prices.list ?? {}).length,
         platformCount: Object.keys(state.prices.platform ?? {}).length,
+        newApi: newApi
+          ? {
+              modelCount: Object.keys(newApi.models ?? {}).length,
+              currency: newApi.currency,
+              groups: groupEntries,
+            }
+          : null,
       },
-      session: session ? { id: session.id, at: session.at, total: session.total, byKey: session.byKey } : null,
+      session: session
+        ? { id: session.id, at: session.at, total: session.total, byKey: session.byKey, turns: session.turns ?? {} }
+        : null,
       today: today ? { date: today.date, total: today.total, byKey: today.byKey } : null,
       total,
       modelPrices: collectModelPrices(),
@@ -650,6 +906,26 @@ export function apply(ctx) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    path: `${ROUTE}/turn`,
+    handler: (req, res) => {
+      try {
+        const url = new URL(req.url ?? '', 'http://localhost')
+        const sessionId = url.searchParams.get('sessionId')
+        const turn = url.searchParams.get('turn')
+        if (!sessionId || turn == null) {
+          writeJson(res, 400, { ok: false, message: '缺少 sessionId 或 turn' })
+          return
+        }
+        const entry = state.sessions[String(sessionId)]?.turns?.[String(turn)] ?? null
+        writeJson(res, 200, { ok: true, build: BUILD, turn: String(turn), entry })
+      } catch (error) {
+        writeJson(res, 500, { ok: false, message: String(error?.message ?? error) })
+      }
+    },
+  }), `${name}: turn route`)
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
     path: `${ROUTE}/settings`,
     handler: async (req, res) => {
       const body = await readBody(req)
@@ -664,7 +940,10 @@ export function apply(ctx) {
       if (Number.isFinite(body.refreshMinutes) && body.refreshMinutes > 0) next.refreshMinutes = Number(body.refreshMinutes)
       if (Array.isArray(body.holidays)) next.holidays = body.holidays.map(String)
       if (body.modelMap && typeof body.modelMap === 'object') next.modelMap = body.modelMap
-      if (body.manualPrices && typeof body.manualPrices === 'object') next.manualPrices = body.manualPrices
+      if (body.manualPrices && typeof body.manualPrices === 'object') next.manualPrices = sanitizeManualPrices(body.manualPrices)
+      if (typeof body.newApiGroup === 'string') next.newApiGroup = body.newApiGroup.trim()
+      if (body.newApiExchangeRate === null || body.newApiExchangeRate === '') next.newApiExchangeRate = null
+      else if (Number.isFinite(Number(body.newApiExchangeRate)) && Number(body.newApiExchangeRate) > 0) next.newApiExchangeRate = Number(body.newApiExchangeRate)
       state.settings = next
       markDirty()
       writeJson(res, 200, { ok: true, settings: next })
@@ -682,4 +961,16 @@ function pruneSessions(state) {
     .sort((a, b) => (state.sessions[a]?.at ?? 0) - (state.sessions[b]?.at ?? 0))
     .slice(0, ids.length - MAX_SESSIONS)
     .forEach((id) => delete state.sessions[id])
+}
+
+/** 每个会话只留最近若干轮，避免状态文件无限增长。 */
+function pruneTurns(session) {
+  const turns = session?.turns
+  if (!turns || typeof turns !== 'object') return
+  const keys = Object.keys(turns)
+  if (keys.length <= MAX_TURNS_PER_SESSION) return
+  keys
+    .sort((a, b) => Number(a) - Number(b))
+    .slice(0, keys.length - MAX_TURNS_PER_SESSION)
+    .forEach((key) => delete turns[key])
 }
